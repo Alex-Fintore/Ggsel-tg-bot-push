@@ -1,0 +1,51 @@
+name: Deploy to VPS
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Copy files via SCP
+        uses: appleboy/scp-action@master
+        with:
+          host: ${{ secrets.VPS_HOST }}
+          username: ${{ secrets.VPS_USERNAME }}
+          key: ${{ secrets.VPS_KEY }}
+          port: ${{ secrets.VPS_PORT }}
+          source: "./"
+          target: "~/ggsel-monitor"
+          strip_components: 0
+
+      - name: Install dependencies and restart via SSH
+        uses: appleboy/ssh-action@master
+        with:
+          host: ${{ secrets.VPS_HOST }}
+          username: ${{ secrets.VPS_USERNAME }}
+          key: ${{ secrets.VPS_KEY }}
+          port: ${{ secrets.VPS_PORT }}
+          script: |
+            cd ~/ggsel-monitor
+            # Create .env from example if not exists (user should manually configure .env on server once)
+            if [ ! -f .env ]; then
+              cp .env.example .env
+              echo "⚠️ Created .env from example. Please configure it!"
+            fi
+            
+            # Install dependencies
+            npm install --production
+            
+            # Start or Restart with PM2
+            if command -v pm2 &> /dev/null; then
+              pm2 restart ggsel-monitor || pm2 start startMonitor-Telegram.js --name "ggsel-monitor"
+              pm2 save
+            else
+              echo "❌ PM2 not found. Please install PM2 on VPS: npm install -g pm2"
+            fi
