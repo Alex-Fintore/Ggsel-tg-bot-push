@@ -12,10 +12,10 @@ Real-time monitoring system for GGSel that tracks new orders, chats, and message
 
 ## Prerequisites
 
-- Node.js (v12 or higher)
+- Node.js 22.13 or higher (built-in SQLite)
 - npm or yarn
 - GGSel seller account
-- Telegram Bot (optional, for notifications)
+- Telegram bot token and owner chat ID
 
 ## Installation
 
@@ -44,7 +44,7 @@ DEBUG_MODE=false
 GGSEL_SELLER_ID=your_seller_id
 GGSEL_SECRET_KEY=your_api_key
 
-# Telegram Bot (optional)
+# Telegram owner notifications
 TELEGRAM_BOT_TOKEN=your_bot_token
 TELEGRAM_CHAT_ID=your_chat_id
 ```
@@ -57,20 +57,28 @@ TELEGRAM_CHAT_ID=your_chat_id
    - Save the bot token
 
 2. **Get Your Chat ID:**
-   - Open Telegram and search for `@@userinfobot`
+   - Open Telegram and search for `@userinfobot`
    - Send `/start`
    - Save the ID
 
 ## Usage
+
+### First start
+
+With the monitor stopped, prepare a private JSON file containing the current highest sale invoice ID in the recent sales window (`sale`), the next Telegram update ID (`telegramOffset`, zero when replies are disabled), and a `messages` object mapping each current unread invoice ID to its latest full-history message ID. Use zero for an empty chat. Read all unread chat pages and omit `newer` when reading their messages. Store the file under `.state/` with owner-only access.
+
+Run `node delivery-state.js init .state/baseline.json` once. This records the cutover time and refuses to replace existing state. Keep the SQLite file on restart. Owner notifications poll every 90 seconds by default. Buyer replies are opt-in via `ENABLE_TELEGRAM_REPLIES=true` and an allowed user ID. Use `node delivery-state.js status` to view aggregate delivery states.
+
+For a manual first installation, use `[skip deploy]` in the merge commit subject to hold automatic deployment until the environment and baseline are prepared.
 
 ### Start the monitor:
 ```bash
 node startMonitor-Telegram.js
 ```
 
-### Test Telegram connection only:
+### Run offline regression tests:
 ```bash
-node TelegramNotifier.js
+npm test
 ```
 
 ### Run in background (Linux/Mac):

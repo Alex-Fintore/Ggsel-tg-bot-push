@@ -3,3 +3,11 @@ node_modules/
 .DS_Store
 *.log
 npm-debug.log*
+.env*
+.state/
+*.sqlite
+*.sqlite-*
+*.db
+*.db-*
+*baseline*.json
+delivery-state*.json

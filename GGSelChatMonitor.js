@@ -1,10 +1,11 @@
-require('dotenv').config();
-const { getToken } = require('./GGSel');
-const Request = require('request');
+const path = require('path');
+const { POLL_INTERVAL_MS } = require('./RetryPolicy');
+require('dotenv').config({ path: path.resolve(__dirname, '.env') });
+const { getToken, makeRequestWithRetry } = require('./GGSel');
 
 class GGSelChatMonitor {
     constructor(options = {}) {
-        this.pollingInterval = options.pollingInterval || 90000; // Default: 45 seconds
+        this.pollingInterval = options.pollingInterval || POLL_INTERVAL_MS;
         this.debugMode = options.debugMode !== undefined ? options.debugMode : (process.env.DEBUG_MODE === 'true');
         this.isRunning = false;
         this.isInitialized = false; // Track if initial load is complete
@@ -13,18 +14,33 @@ class GGSelChatMonitor {
         this.lastMessageIds = new Map(); // Track highest message ID seen per chat
         this.productCache = new Map(); // Cache product names by product ID
         this.invoiceCache = new Map(); // Cache invoice details by invoice ID (order number)
-        this.lastSaleInvoiceId = null; // Track last sale to detect new orders
-        this.onNewChat = options.onNewChat || this.defaultNewChatHandler(this);
-        this.onNewMessage = options.onNewMessage || this.defaultNewMessageHandler(this);
-        this.onNewOrder = options.onNewOrder || this.defaultNewOrderHandler(this);
+        this.store = options.store;
+        this.lastSaleInvoiceId = this.store?.get("sale") ?? null; // Track last sale to detect new orders
+        this.pollCounter = 0;
+        this.lastPollSuccessAt = null;
+        this.consecutivePollFailures = 0;
+        this.healthAlertThreshold = options.healthAlertThreshold || 3;
+        this.healthAlertCooldownMs = options.healthAlertCooldownMs || 30 * 60 * 1000;
+        this.lastHealthAlertAt = 0;
+        this.onHealthAlert = options.onHealthAlert || null;
+        this.onHealthRecovery = options.onHealthRecovery || null;
+
+        this.logWithTimestamp = (method, args) => {
+            const timestamp = new Date().toISOString();
+            console[method](`[${timestamp}]`, ...args);
+        };
 
         // Create logger for this instance
         this.logger = {
-            log: (...args) => this.debugMode && console.log(...args),
-            error: (...args) => console.error(...args), // Always show errors
-            warn: (...args) => this.debugMode && console.warn(...args),
-            info: (...args) => this.debugMode && console.info(...args)
+            log: (...args) => this.debugMode && this.logWithTimestamp('log', args),
+            error: (...args) => this.logWithTimestamp('error', args), // Always show errors
+            warn: (...args) => this.debugMode && this.logWithTimestamp('warn', args),
+            info: (...args) => this.debugMode && this.logWithTimestamp('info', args)
         };
+
+        this.onNewChat = options.onNewChat || ((chat, productName) => this.defaultNewChatHandler(chat, productName));
+        this.onNewMessage = options.onNewMessage || ((chat, newMessageCount, messages, productName) => this.defaultNewMessageHandler(chat, newMessageCount, messages, productName));
+        this.onNewOrder = options.onNewOrder || ((sale) => this.defaultNewOrderHandler(sale));
     }
 
     // Default handlers
@@ -88,69 +104,153 @@ class GGSelChatMonitor {
         this.logger.log('═'.repeat(70));
     }
 
+    isNetworkError(error) {
+        const message = String(error?.message || error || '').toUpperCase();
+        return ['ETIMEDOUT', 'ECONNRESET', 'ECONNREFUSED', 'ESOCKETTIMEDOUT', 'ERR_REQUEST_TIMEOUT', 'ENOTFOUND', 'EAI_AGAIN', 'ECONNABORTED'].some(code => message.includes(code));
+    }
+
+    shouldLogPollSummary(summary = {}) {
+        return this.debugMode && (
+            summary.currentChatCount > 0 ||
+            summary.newOrders > 0 ||
+            summary.newChats > 0 ||
+            summary.newMessages > 0 ||
+            this.pollCounter % 20 === 0
+        );
+    }
+
+    healthState() {
+        return this.store?.get('health') || { lastAlertAt: 0, incident: null };
+    }
+
+    async notifyHealthFailure(error, context = 'poll') {
+        this.consecutivePollSuccesses = 0;
+        const health = this.healthState();
+        let incident = health.incident;
+        if (incident?.recoveryKey) {
+            const state = this.store.deliveryState(incident.recoveryKey);
+            if (state === 'sent') incident = health.incident = null;
+            else {
+                // A queued recovery is no longer current after a failed poll.
+                this.store.cancelPending(incident.recoveryKey, 'health_recurred');
+                incident.recoveryKey = null;
+            }
+        }
+        if (incident) incident.failures = Math.max(incident.failures, this.consecutivePollFailures);
+        const now = Date.now();
+        if (this.store && this.onHealthAlert &&
+            this.consecutivePollFailures >= this.healthAlertThreshold &&
+            now - health.lastAlertAt >= this.healthAlertCooldownMs) {
+            const deliveryKey = `health:alert:${require('crypto').randomUUID()}`;
+            try {
+                await this.onHealthAlert({ deliveryKey,
+                    consecutiveFailures: this.consecutivePollFailures,
+                    error: error.message, context, lastSuccessAt: this.lastPollSuccessAt });
+                // Entry callbacks propagate enqueue failures; only sent is delivery proof.
+                if (this.store.deliveryState(deliveryKey)) {
+                    if (!incident) incident = health.incident = { alerts: [], failures: 0 };
+                    incident.alerts.push(deliveryKey);
+                    incident.failures = Math.max(incident.failures, this.consecutivePollFailures);
+                    health.lastAlertAt = now;
+                }
+            } catch (notifyError) {
+                this.logger.error('Failed to queue health alert');
+            }
+        }
+        this.store?.set('health', health);
+    }
+
+    async notifyHealthRecoveryIfNeeded(context = 'poll') {
+        this.consecutivePollSuccesses = (this.consecutivePollSuccesses || 0) + 1;
+        const health = this.healthState();
+        const incident = health.incident;
+        if (!incident || !this.onHealthRecovery) return;
+        if (incident.recoveryKey) {
+            if (this.store.deliveryState(incident.recoveryKey) === 'sent') {
+                health.incident = null;
+                this.store.set('health', health);
+            }
+            return; // Includes ambiguous recovery: never replay automatically.
+        }
+        // Reuse the existing failure threshold for symmetric consecutive successes.
+        // Success streak is intentionally reset by process restart.
+        if (this.consecutivePollSuccesses < this.healthAlertThreshold) return;
+        const states = incident.alerts.map(key => this.store.deliveryState(key));
+        if (!states.includes('sent')) {
+            if (!states.some(state => ['pending', 'preparing', 'sending'].includes(state))) {
+                health.incident = null;
+                this.store.set('health', health);
+            }
+            return; // Ambiguous alerts are not evidence that the incident was reported.
+        }
+        const deliveryKey = `health:recovery:${require('crypto').randomUUID()}`;
+        try {
+            await this.onHealthRecovery({ deliveryKey,
+                consecutiveFailures: incident.failures, context,
+                recoveredAt: new Date().toISOString() });
+            if (this.store.deliveryState(deliveryKey)) {
+                incident.recoveryKey = deliveryKey;
+                this.store.set('health', health);
+            }
+        } catch (notifyError) {
+            this.logger.error('Failed to queue recovery alert');
+        }
+    }
+
     // Fetch last sales
     async fetchLastSales(token, top = 10) {
-        return new Promise((resolve, reject) => {
-            const sellerId = process.env.GGSEL_SELLER_ID;
-            if (!sellerId) {
-                reject(new Error('GGSEL_SELLER_ID is required in .env'));
-                return;
-            }
-            const url = `https://seller.ggsel.net/api_sellers/api/seller-last-sales?token=${token}&seller_id=${sellerId}&top=${top}`;
+        const sellerId = process.env.GGSEL_SELLER_ID;
+        if (!sellerId) {
+            throw new Error('GGSEL_SELLER_ID is required in .env');
+        }
 
-            Request({
-                url: url,
-                method: 'GET',
-                headers: {
-                    'Accept': 'application/json',
-                    'locale': 'en'
-                },
-                json: true,
-                timeout: 10000
-            }, (error, response, body) => {
-                if (error) {
-                    reject(error);
-                } else if (response.statusCode < 200 || response.statusCode >= 300) {
-                    reject(new Error(`HTTP ${response.statusCode}: ${JSON.stringify(body)}`));
-                } else {
-                    resolve(body);
-                }
-            });
+        const url = `https://seller.ggsel.com/api_sellers/api/seller-last-sales?token=${token}&seller_id=${sellerId}&top=${top}`;
+        const { response, body } = await makeRequestWithRetry({
+            url,
+            method: 'GET',
+            headers: {
+                'Accept': 'application/json',
+                'locale': 'en',
+                'User-Agent': "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+            },
+            json: true,
+            timeout: 10000
         });
+
+        this.salesStatus = response?.statusCode;
+        return body;
     }
 
     // Fetch invoice details to get buyer email
     async fetchInvoiceDetails(token, invoiceId) {
-        return new Promise((resolve, reject) => {
-            const url = `https://seller.ggsel.net/api_sellers/api/purchase/info/${invoiceId}?token=${token}`;
+        const url = `https://seller.ggsel.com/api_sellers/api/purchase/info/${invoiceId}?token=${token}`;
 
-            this.logger.log(`📡 API Call: GET /purchase/info/${invoiceId}`);
+        this.logger.log(`📡 API Call: GET /purchase/info/${invoiceId}`);
 
-            Request({
-                url: url,
+        try {
+            const { body } = await makeRequestWithRetry({
+                url,
                 method: 'GET',
                 headers: {
                     'Accept': 'application/json',
-                    'locale': 'en'
+                    'locale': 'en',
+                    'User-Agent': "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
                 },
                 json: true,
                 timeout: 10000
-            }, (error, response, body) => {
-                if (error) {
-                    this.logger.error(`❌ Request error: ${error.message}`);
-                    reject(error);
-                } else if (response.statusCode < 200 || response.statusCode >= 300) {
-                    this.logger.error(`❌ HTTP ${response.statusCode} - Body:`, JSON.stringify(body));
-                    reject(new Error(`HTTP ${response.statusCode}`));
-                } else if (body.retval !== 0) {
-                    this.logger.error(`❌ API Error: ${body.retdesc}`);
-                    reject(new Error(`API Error: ${body.retdesc}`));
-                } else {
-                    this.logger.log(`✅ Purchase info received for invoice ${invoiceId}`);
-                    resolve(body.content);
-                }
             });
-        });
+
+            if (body.retval !== 0) {
+                this.logger.error(`❌ API Error: ${body.retdesc}`);
+                throw new Error(`API Error: ${body.retdesc}`);
+            }
+
+            this.logger.log(`✅ Purchase info received for invoice ${invoiceId}`);
+            return body.content;
+        } catch (error) {
+            this.logger.error(`❌ Request error: ${error.message}`);
+            throw error;
+        }
     }
 
     // Helper: Get buyer email for a chat (using invoice cache)
@@ -182,133 +282,129 @@ class GGSelChatMonitor {
 
     // Fetch product details
     async fetchProduct(token, productId) {
-        // Check cache first
         if (this.productCache.has(productId)) {
             return this.productCache.get(productId);
         }
 
-        return new Promise((resolve, reject) => {
-            const url = `https://seller.ggsel.net/api_sellers/api/products/${productId}/data?token=${token}`;
+        const url = `https://seller.ggsel.com/api_sellers/api/products/${productId}/data?token=${token}`;
 
-            Request({
-                url: url,
-                method: 'GET',
-                headers: {
-                    'Accept': 'application/json'
-                },
-                json: true,
-                timeout: 10000
-            }, (error, response, body) => {
-                if (error) {
-                    this.logger.error(`❌ Request error: ${error.message}`);
-                    reject(error);
-                } else if (response.statusCode < 200 || response.statusCode >= 300) {
-                    this.logger.error(`❌ HTTP ${response.statusCode} - Body:`, JSON.stringify(body));
-                    reject(new Error(`HTTP ${response.statusCode}`));
-                } else if (body.retval !== 0) {
-                    this.logger.error(`❌ API Error: ${body.retdesc}`);
-                    reject(new Error(`API Error: ${body.retdesc}`));
-                } else {
-                    // Correct path: body.product.name
-                    const productName = body?.product?.name || `Product ${productId}`;
-                    // Cache the product name
-                    this.productCache.set(productId, productName);
-                    resolve(productName);
-                }
-            });
-        });
-    }
-
-    // Fetch list of chats (only with unread messages for efficiency)
-    async fetchChats(token) {
-        return new Promise((resolve, reject) => {
-            const url = `https://seller.ggsel.net/api_sellers/api/debates/v2/chats?token=${token}&filter_new=1&pagesize=200`;
-
-            Request({
-                url: url,
+        try {
+            const { body } = await makeRequestWithRetry({
+                url,
                 method: 'GET',
                 headers: {
                     'Accept': 'application/json',
-                    'Authorization': `Bearer ${token}`
+                    'User-Agent': "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
                 },
                 json: true,
                 timeout: 10000
-            }, (error, response, body) => {
-                if (error) {
-                    this.logger.error(`❌ Request error: ${error.message}`);
-                    reject(error);
-                } else if (response.statusCode < 200 || response.statusCode >= 300) {
-                    this.logger.error(`❌ HTTP ${response.statusCode} - Body:`, JSON.stringify(body));
-                    reject(new Error(`HTTP ${response.statusCode}`));
-                } else {
-                    this.logger.log(`✅ Chats received`);
-                    resolve(body);
-                }
             });
-        });
+
+            if (body.retval !== 0) {
+                this.logger.error(`❌ API Error: ${body.retdesc}`);
+                throw new Error(`API Error: ${body.retdesc}`);
+            }
+
+            const productName = body?.product?.name || `Product ${productId}`;
+            this.productCache.set(productId, productName);
+            return productName;
+        } catch (error) {
+            this.logger.error(`❌ Request error: ${error.message}`);
+            throw error;
+        }
+    }
+
+    // Fetch list of chats (only with unread messages for efficiency)
+    async fetchChats(token, page = 1) {
+        const url = `https://seller.ggsel.com/api_sellers/api/debates/v2/chats?token=${token}&filter_new=1&pagesize=200&page=${page}`;
+
+        try {
+            const { response, body } = await makeRequestWithRetry({
+                url,
+                method: 'GET',
+                headers: {
+                    'Accept': 'application/json',
+                    'Authorization': `Bearer ${token}`,
+                    'User-Agent': "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+                },
+                json: true,
+                timeout: 10000
+            });
+
+            this.chatsStatus = response?.statusCode;
+            return body;
+        } catch (error) {
+            this.logger.error(`❌ Request error: ${error.message}`);
+            throw error;
+        }
     }
 
     // Fetch messages for a specific chat
-    async fetchMessages(token, chatId, count = 10) {
-        return new Promise((resolve, reject) => {
-            const url = `https://seller.ggsel.net/api_sellers/api/debates/v2?token=${token}&id_i=${chatId}&count=${count}&newer=1`;
+    async fetchMessages(token, chatId, count = 100, before = null, unreadOnly = true) {
+        const url = `https://seller.ggsel.com/api_sellers/api/debates/v2?token=${token}&id_i=${chatId}&count=${Math.min(count, 100)}${unreadOnly ? "&newer=1" : ""}${before == null ? "" : `&id_to=${before}`}`;
 
-            Request({
-                url: url,
+        try {
+            const { body } = await makeRequestWithRetry({
+                url,
                 method: 'GET',
-                headers: { 'Accept': 'application/json' },
+                headers: {
+                    'Accept': 'application/json',
+                    'User-Agent': "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+                },
                 json: true,
                 timeout: 10000
-            }, (error, response, body) => {
-                if (error) {
-                    this.logger.error(`❌ Request error: ${error.message}`);
-                    reject(error);
-                } else if (response.statusCode < 200 || response.statusCode >= 300) {
-                    this.logger.error(`❌ HTTP ${response.statusCode} - Body:`, JSON.stringify(body));
-                    reject(new Error(`HTTP ${response.statusCode}`));
-                } else {
-                    this.logger.log(`✅ Messages received for chat ${chatId}`);
-                    resolve(body || []);
-                }
             });
-        });
+
+            return body;
+        } catch (error) {
+            this.logger.error(`❌ Request error: ${error.message}`);
+            throw error;
+        }
     }
 
     // Check for new orders
     async checkNewOrders(token) {
+        let newOrdersCount = 0;
+
         try {
-            const salesResponse = await this.fetchLastSales(token, 20);  // Increased from 5 to 20
+            let top = 20, previousSize = -1;
+            let salesResponse;
+            while (true) {
+                salesResponse = await this.fetchLastSales(token, top);
+                if (salesResponse.retval !== 0 || !Array.isArray(salesResponse.sales)) throw new Error("sales_api_failed");
+                // A late-paid old invoice above newer ones is not the history boundary.
+                if (salesResponse.sales.length === 0 || this.lastSaleInvoiceId === null ||
+                    Number(salesResponse.sales.at(-1).invoice_id) <= this.lastSaleInvoiceId) break;
+                if (salesResponse.sales.length <= previousSize) throw new Error("sales_history_gap");
+                previousSize = salesResponse.sales.length;
+                top += 20;
+            }
 
             if (salesResponse.retval !== 0) {
                 this.logger.error('Sales API error:', salesResponse.retdesc);
-                return;
+                throw new Error("sales_api_failed");
             }
 
             const sales = salesResponse.sales || [];
 
             if (sales.length === 0) {
-                return;
+                return 0;
             }
 
-            // Debug: Show what we're checking (only when initialized)
-            if (this.isInitialized) {
+            if (this.isInitialized && this.debugMode && this.pollCounter % 20 === 0) {
                 const invoiceIds = sales.map(s => s.invoice_id).join(', ');
                 this.logger.log(`🔍 Checking orders: [${invoiceIds}] vs last known: ${this.lastSaleInvoiceId}`);
             }
 
-            // Find the ACTUAL highest invoice ID in the returned sales
             const highestInvoiceInList = Math.max(...sales.map(s => s.invoice_id));
 
-            // FIRST RUN: Initialize with current highest invoice
             if (this.lastSaleInvoiceId === null) {
                 this.lastSaleInvoiceId = highestInvoiceInList;
                 this.logger.log(`📊 Initialized tracking to invoice: ${this.lastSaleInvoiceId}`);
-                return; // Don't alert on existing orders
+                return 0;
             }
 
-            // Check if there are any new sales (after initialization)
             if (this.isInitialized && highestInvoiceInList > this.lastSaleInvoiceId) {
-                // We have new sales - find all sales GREATER than last known
                 const newSales = [];
                 for (const sale of sales) {
                     if (sale.invoice_id > this.lastSaleInvoiceId) {
@@ -316,48 +412,28 @@ class GGSelChatMonitor {
                     }
                 }
 
+                newOrdersCount = newSales.length;
                 this.logger.log(`✅ Found ${newSales.length} new order(s)!`);
 
-                // Debug: Show first sale structure
-                if (newSales.length > 0) {
+                if (newSales.length > 0 && this.debugMode) {
                     this.logger.log('🔍 Sale object keys:', Object.keys(newSales[0]));
                 }
 
-                // Sort by invoice ID ascending (oldest first)
                 newSales.sort((a, b) => a.invoice_id - b.invoice_id);
 
-                // Notify for each new sale (with buyer email and actual amount)
                 for (const sale of newSales) {
-                    // Check cache first by invoice ID
                     let invoiceData = this.invoiceCache.get(sale.invoice_id);
 
                     if (!invoiceData) {
-                        // Fetch full invoice details from purchase API
                         let buyerEmail = null;
                         let orderAmount = null;
-
-                        this.logger.log(`🔍 Fetching order details for invoice ${sale.invoice_id}...`);
 
                         try {
                             const purchaseInfo = await this.fetchInvoiceDetails(token, sale.invoice_id);
                             buyerEmail = purchaseInfo?.buyer_info?.email || null;
-                            orderAmount = purchaseInfo?.amount || null; // Actual amount paid
-                            const currencyType = purchaseInfo?.currency_type || null; // Currency (USD, RUB, EUR, etc.)
+                            orderAmount = purchaseInfo?.amount || null;
+                            const currencyType = purchaseInfo?.currency_type || null;
 
-                            if (buyerEmail) {
-                                this.logger.log(`✅ Got buyer email: ${buyerEmail}`);
-                            } else {
-                                this.logger.log(`⚠️  No email in purchase info for invoice ${sale.invoice_id}`);
-                            }
-
-                            if (orderAmount && currencyType) {
-                                this.logger.log(`✅ Got order amount: ${orderAmount} ${currencyType}`);
-                            } else {
-                                this.logger.log(`⚠️  No amount/currency in purchase info for invoice ${sale.invoice_id}`);
-                                this.logger.log(`📋 Purchase info structure:`, JSON.stringify(purchaseInfo, null, 2));
-                            }
-
-                            // Add formatted amount to sale
                             if (orderAmount && currencyType) {
                                 sale.order_amount = orderAmount;
                                 sale.currency_type = currencyType;
@@ -367,7 +443,6 @@ class GGSelChatMonitor {
                             this.logger.error(`❌ Failed to fetch order details for invoice ${sale.invoice_id}: ${error.message}`);
                         }
 
-                        // Cache the invoice data by invoice ID
                         invoiceData = {
                             invoice_id: sale.invoice_id,
                             buyer_email: buyerEmail,
@@ -378,165 +453,112 @@ class GGSelChatMonitor {
                             date: sale.date
                         };
                         this.invoiceCache.set(sale.invoice_id, invoiceData);
-                    } else {
-                        this.logger.log(`📦 Using cached data for invoice ${sale.invoice_id}: ${invoiceData.buyer_email || 'no email'}, amount: ${invoiceData.formatted_amount || 'unknown'}`);
                     }
 
-                    // Add cached data to sale object
                     sale.buyer_email = invoiceData.buyer_email;
                     sale.order_amount = invoiceData.order_amount;
                     sale.currency_type = invoiceData.currency_type;
                     sale.formatted_amount = invoiceData.formatted_amount;
 
-                    this.onNewOrder(sale);
+                    await this.onNewOrder(sale);
                 }
 
-                // CRITICAL: Update to the HIGHEST invoice ID (last in sorted newSales array)
-                // NOT latestSale which is just sales[0]!
                 const highestInvoiceId = Math.max(...newSales.map(s => s.invoice_id));
                 this.lastSaleInvoiceId = highestInvoiceId;
                 this.logger.log(`📊 Updated tracking to invoice: ${this.lastSaleInvoiceId}`);
             }
-            // If no new orders, DON'T update lastSaleInvoiceId - keep tracking from the same point
 
+            return newOrdersCount;
         } catch (error) {
             this.logger.error('Error checking new orders:', error.message);
+            throw error;
         }
     }
 
     // Main polling function
     async poll() {
         if (!this.isRunning) return;
+        const lease = this.store?.acquire('ggselPollOwner');
+        if (this.store && !lease) {
+            setTimeout(() => this.poll(), this.pollingInterval);
+            return;
+        }
+        try { await this.pollOnce(); }
+        finally { if (lease) this.store.release('ggselPollOwner', lease); }
+    }
+
+    async pollOnce() {
+        if (!this.isRunning) return;
+
+        this.pollCounter += 1;
+
+        let currentChatCount = 0;
+        let newChatsCount = 0;
+        let newMessagesFound = 0;
+        let newOrdersCount = 0;
+        let chatsChecked = 0;
 
         try {
             const token = await getToken();
+            const failures = [];
+            try { newOrdersCount = await this.checkNewOrders(token); }
+            catch (error) { failures.push(error); }
 
-            // Check for new orders FIRST (most important!)
-            await this.checkNewOrders(token);
-
-            // Then check chats and messages
-            const chatsResponse = await this.fetchChats(token);
-            const chats = chatsResponse.items || [];
-
-            const currentChatCount = chats.length;
-
-            // Debug: Show chat tracking info
-            this.logger.log(`\n💬 Chat Detection:`);
-            this.logger.log(`   Current chats: ${currentChatCount}`);
-            this.logger.log(`   Last known chats: ${this.lastChatCount}`);
-            this.logger.log(`   Tracked messages: ${this.lastMessageCounts.size}`);
-            this.logger.log(`   Initialized: ${this.isInitialized}`);
-
-            // Check for new chats
-            if (this.lastChatCount > 0 && currentChatCount > this.lastChatCount) {
-                const newChatsCount = currentChatCount - this.lastChatCount;
-                this.logger.log(`\n🔔 Detected ${newChatsCount} new chat(s)!`);
-
-                const newChats = chats.slice(0, newChatsCount);
-
-                for (const chat of newChats) {
-                    this.logger.log(`\n💬 Processing new chat: ${chat.id_i}`);
-                    this.logger.log(`🔍 Chat object fields:`, Object.keys(chat));
-                    this.logger.log(`🔍 Chat ID (chat.id): ${chat.id}`);
-                    this.logger.log(`🔍 Invoice ID (chat.id_i): ${chat.id_i}`);
-
-                    let productName = null;
-                    try {
-                        productName = await this.fetchProduct(token, chat.product);
-                    } catch (error) {
-                        this.logger.error(`Could not fetch product name for ${chat.product}`);
-                    }
-
-                    // Fetch buyer email for chat (chat.id_i is the invoice ID)
-                    const buyerEmail = await this.getChatBuyerEmail(token, chat.id_i);
-                    chat.email = buyerEmail; // Add email to chat object
-
-                    // ALWAYS fetch messages for new chat to see if there are any initial messages
-                    let initialMessages = [];
-                    let latestMessageId = null;
-
-                    try {
-                        this.logger.log(`   📨 Fetching messages for new chat ${chat.id_i}...`);
-                        const allMessages = await this.fetchMessages(token, chat.id_i, 200);
-
-                        if (allMessages && allMessages.length > 0) {
-                            // Sort by ID to ensure we get the latest
-                            allMessages.sort((a, b) => a.id - b.id);
-                            initialMessages = allMessages;
-                            latestMessageId = allMessages[allMessages.length - 1].id;
-
-                            this.logger.log(`   ✅ Found ${allMessages.length} initial message(s), latest ID: ${latestMessageId}`);
-                        } else {
-                            this.logger.log(`   📭 No messages in new chat yet`);
-                        }
-                    } catch (error) {
-                        this.logger.error(`   ❌ Error fetching messages for new chat ${chat.id_i}:`, error.message);
-                    }
-
-                    // Send new chat notification
-                    this.onNewChat(chat, productName);
-
-                    // If there are initial messages, also send message notification
-                    if (initialMessages.length > 0) {
-                        this.logger.log(`   📨 Sending ${initialMessages.length} initial message(s) notification`);
-                        this.onNewMessage(chat, initialMessages.length, initialMessages, productName);
-
-                        // Initialize with latest message ID
-                        this.lastMessageIds.set(chat.id_i, latestMessageId);
-                    } else {
-                        // Initialize with 0 (no messages yet)
-                        this.lastMessageIds.set(chat.id_i, 0);
-                    }
-                }
+            const chats = [];
+            for (let page = 1, pages = 1; page <= pages; page++) {
+                const response = await this.fetchChats(token, page);
+                if (!Array.isArray(response.items)) throw new Error("chats_api_failed");
+                if (response.items.length === 0) break;
+                pages = response.cnt_pages ?? (response.items.length < 200 ? 1 : NaN);
+                if (!Number.isInteger(pages) || pages < 0) throw new Error("chats_pagination_unknown");
+                chats.push(...response.items.filter(c => c && c.id_i));
             }
-
-            // Check for new messages in chats
-            let chatsChecked = 0;
-            let chatsInitialized = 0;
-            let newMessagesFound = 0;
-
-            this.logger.log(`\n💬 Checking ${chats.length} chats with potential unread messages...`);
+            currentChatCount = chats.length;
 
             for (const chat of chats) {
                 const chatId = chat.id_i;
+                if (!chatId) continue;
                 chatsChecked++;
 
                 try {
-                    // Fetch ALL messages for this chat (up to 200)
-                    const allMessages = await this.fetchMessages(token, chatId, 200);
-
+                    const saved = this.store?.get(`message:${chatId}`) ?? this.lastMessageIds.get(chatId);
+                    const cutover = saved == null ? this.store?.get('captureStartedAt') : null;
+                    if (saved == null && cutover == null) throw new Error('missing_chat_cutover');
+                    const messageTime = message => {
+                        if (cutover == null) return Infinity;
+                        if (typeof message.date_written !== 'string' || !/(?:Z|[+-]\d{2}:?\d{2})$/.test(message.date_written) ||
+                            !Number.isFinite(Date.parse(message.date_written))) throw new Error('message_timezone_unknown');
+                        return Date.parse(message.date_written);
+                    };
+                    const messagesById = new Map();
+                    let before = null;
+                    let historyComplete = false;
+                    while (true) {
+                        // The unread-only endpoint can return one row from a long-standing chat.
+                        const page = await this.fetchMessages(token, chatId, 100, before, saved != null);
+                        if (!Array.isArray(page) || page.some(m => !Number.isSafeInteger(m.id) || m.id <= 0)) throw new Error("messages_api_failed");
+                        const size = messagesById.size;
+                        for (const message of page) messagesById.set(message.id, message);
+                        historyComplete = page.length < 100;
+                        if (historyComplete || page.some(m => m.id <= (saved ?? 0)) ||
+                            (cutover != null && page.some(m => messageTime(m) < cutover))) break;
+                        if (messagesById.size === size) throw new Error("message_history_gap");
+                        before = Math.min(...page.map(m => m.id));
+                    }
+                    const allMessages = [...messagesById.values()];
                     if (!allMessages || allMessages.length === 0) {
-                        // No messages in this chat
                         continue;
                     }
 
-                    // Sort messages by ID (ascending) to get latest
                     allMessages.sort((a, b) => a.id - b.id);
-
-                    // Get the highest message ID
                     const latestMessageId = allMessages[allMessages.length - 1].id;
-                    const lastKnownMessageId = this.lastMessageIds.get(chatId);
+                    const lastKnownMessageId = saved ?? 0;
 
-                    if (lastKnownMessageId === undefined) {
-                        // First time seeing this chat - initialize
-                        this.lastMessageIds.set(chatId, latestMessageId);
-                        chatsInitialized++;
-                        this.logger.log(`   📝 Initialized chat ${chatId} with message ID ${latestMessageId}`);
-                        continue; // Don't notify on initial load
-                    }
-
-                    // Check if there are new messages
                     if (latestMessageId > lastKnownMessageId) {
-                        // Find new messages (IDs greater than last known)
-                        const newMessages = allMessages.filter(msg => msg.id > lastKnownMessageId);
-
+                        const newMessages = allMessages.filter(msg => msg.id > lastKnownMessageId && messageTime(msg) >= (cutover ?? 0));
                         if (newMessages.length > 0) {
                             newMessagesFound++;
 
-                            this.logger.log(`\n📨 Detected ${newMessages.length} new message(s) in chat ${chatId}`);
-                            this.logger.log(`   Last known ID: ${lastKnownMessageId}, Latest ID: ${latestMessageId}`);
-
-                            // Get product name
                             let productName = null;
                             try {
                                 productName = await this.fetchProduct(token, chat.product);
@@ -544,47 +566,61 @@ class GGSelChatMonitor {
                                 this.logger.error(`Could not fetch product name for ${chat.product}`);
                             }
 
-                            // Get buyer email
                             const buyerEmail = await this.getChatBuyerEmail(token, chatId);
                             chat.email = buyerEmail;
 
-                            // Update chat message count if available
                             if (chat.cnt_msg) {
                                 chat.cnt_msg = allMessages.length;
                             }
 
-                            // Notify about new messages
-                            this.onNewMessage(chat, newMessages.length, newMessages, productName);
-
-                            // Update last known message ID
+                            if (saved == null && historyComplete && newMessages.length === allMessages.length) {
+                                await this.onNewChat(chat, productName);
+                                newChatsCount++;
+                            }
+                            await this.onNewMessage(chat, newMessages.length, newMessages, productName);
+                            this.lastMessageIds.set(chatId, latestMessageId);
+                        } else {
+                            this.store?.advance(`message:${chatId}`, latestMessageId);
                             this.lastMessageIds.set(chatId, latestMessageId);
                         }
                     }
-
                 } catch (error) {
-                    this.logger.error(`Error checking messages for chat ${chatId}:`, error.message);
+                    this.logger.error("Error checking messages:", error.message);
+                    failures.push(error);
                 }
             }
+            if (failures.length) throw failures[0];
 
-            this.logger.log(`\n   Summary: Checked ${chatsChecked} chats, Initialized ${chatsInitialized}, Found new messages in ${newMessagesFound} chats`);
+            if (this.shouldLogPollSummary({
+                currentChatCount,
+                newOrders: newOrdersCount,
+                newChats: newChatsCount,
+                newMessages: newMessagesFound
+            })) {
+                this.logger.log(`📊 Poll #${this.pollCounter}: chats=${currentChatCount}, newOrders=${newOrdersCount}, newChats=${newChatsCount}, newMessages=${newMessagesFound}, checkedChats=${chatsChecked}`);
+            }
 
-
-            // Update chat count
+            await this.notifyHealthRecoveryIfNeeded('poll');
+            this.consecutivePollFailures = 0;
+            this.lastPollSuccessAt = new Date().toISOString();
             this.lastChatCount = currentChatCount;
+            console.info(`[${this.lastPollSuccessAt}] poll complete sales_http=${this.salesStatus} chats_http=${this.chatsStatus} new_orders=${newOrdersCount} new_chats=${newChatsCount} chats_with_new_messages=${newMessagesFound}`);
 
         } catch (error) {
-            this.logger.error('Polling error:', error.message);
+            this.consecutivePollFailures += 1;
+            this.logger.error(`Polling error [${this.consecutivePollFailures} consecutive]:`, error.message);
+            this.nextPollDelay = error.retryAfterMs || 0;
+            await this.notifyHealthFailure(error, 'poll');
         }
 
-        // Mark as initialized after first poll completes (prevents false alerts on startup)
         if (!this.isInitialized) {
             this.isInitialized = true;
             this.logger.log('✅ First poll complete - now detecting new orders\n');
         }
 
-        // Schedule next poll
         if (this.isRunning) {
-            setTimeout(() => this.poll(), this.pollingInterval);
+            setTimeout(() => this.poll(), Math.max(this.pollingInterval, this.nextPollDelay || 0));
+            this.nextPollDelay = 0;
         }
     }
 
@@ -599,47 +635,11 @@ class GGSelChatMonitor {
         this.logger.log(`📊 Polling interval: ${this.pollingInterval}ms (${this.pollingInterval / 1000}s)`);
         this.logger.log('');
 
+        if (this.lastSaleInvoiceId === null) throw new Error("Missing durable baseline; see README.md");
+        this.isInitialized = true;
         this.isRunning = true;
 
-        // Initial load - just record counts without notifications
-        try {
-            const token = await getToken();
-
-            // Initialize last sale
-            const salesResponse = await this.fetchLastSales(token, 1);
-            if (salesResponse.retval === 0 && salesResponse.sales && salesResponse.sales.length > 0) {
-                this.lastSaleInvoiceId = salesResponse.sales[0].invoice_id;
-                this.logger.log(`✅ Initialized with last sale: Invoice ${this.lastSaleInvoiceId}`);
-            }
-
-            // Initialize chats
-            const chatsResponse = await this.fetchChats(token);
-            const chats = chatsResponse.items || [];
-
-            this.lastChatCount = chats.length;
-
-            // Initialize message counts for all chats and cache product names
-            for (const chat of chats) {
-                this.lastMessageCounts.set(chat.id_i, chat.cnt_msg || 0);
-
-                // Preload product names
-                try {
-                    await this.fetchProduct(token, chat.product);
-                } catch (error) {
-                    // Ignore errors during preload
-                }
-            }
-
-            this.logger.log(`✅ Initialized with ${this.lastChatCount} existing chats`);
-            this.logger.log(`✅ Cached ${this.productCache.size} product names`);
-            this.logger.log(`✅ Tracking from invoice: ${this.lastSaleInvoiceId}`);
-            this.logger.log('👀 Now monitoring for new orders, chats, and messages...\n');
-        } catch (error) {
-            this.logger.error('❌ Initialization error:', error.message);
-        }
-
-        // Start polling - isInitialized will be set after first poll
-        this.poll();
+        await this.poll();
     }
 
     // Stop monitoring
@@ -676,22 +676,22 @@ if (require.main === module) {
         pollingInterval: 15000,
 
         onNewOrder: (sale) => {
-            this.logger.log('\n💰 KA-CHING! NEW ORDER!');
-            this.logger.log('═'.repeat(70));
-            this.logger.log(`🆔 Invoice: ${sale.invoice_id}`);
-            this.logger.log(`📦 Product: ${sale.product.name}`);
-            this.logger.log(`💵 ${sale.product.price_usd} USD`);
-            this.logger.log('═'.repeat(70));
+            monitor.logger.log('\n💰 KA-CHING! NEW ORDER!');
+            monitor.logger.log('═'.repeat(70));
+            monitor.logger.log(`🆔 Invoice: ${sale.invoice_id}`);
+            monitor.logger.log(`📦 Product: ${sale.product.name}`);
+            monitor.logger.log(`💵 ${sale.product.price_usd} USD`);
+            monitor.logger.log('═'.repeat(70));
         },
 
         onNewChat: (chat, productName) => {
-            this.logger.log('\n💬 New chat for order', chat.id_i);
+            monitor.logger.log('\n💬 New chat for order', chat.id_i);
         },
 
         onNewMessage: (chat, newCount, messages, productName) => {
-            this.logger.log('\n📨 New message in order', chat.id_i);
+            monitor.logger.log('\n📨 New message in order', chat.id_i);
             if (messages && messages.length > 0) {
-                this.logger.log(`"${messages[0].message}"`);
+                monitor.logger.log(`"${messages[0].message}"`);
             }
         }
     });
@@ -700,15 +700,15 @@ if (require.main === module) {
 
     setInterval(() => {
         const stats = monitor.getStats();
-        this.logger.log(`\n📊 Monitoring... ${stats.totalChats} chats`);
+        monitor.logger.log(`\n📊 Monitoring... ${stats.totalChats} chats`);
     }, 60000);
 
     process.on('SIGINT', () => {
-        this.logger.log('\n📊 Stats:', monitor.getStats());
+        monitor.logger.log('\n📊 Stats:', monitor.getStats());
         monitor.stop();
         process.exit(0);
     });
 
-    this.logger.log('💡 Press Ctrl+C to stop\n');
+    monitor.logger.log('💡 Press Ctrl+C to stop\n');
     process.stdin.resume();
 }
