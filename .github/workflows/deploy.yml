@@ -8,6 +8,7 @@ on:
 
 jobs:
   deploy:
+    if: github.event_name != 'push' || !contains(github.event.head_commit.message, '[skip deploy]')
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -32,16 +33,12 @@ jobs:
           key: ${{ secrets.VPS_KEY }}
           port: ${{ secrets.VPS_PORT }}
           script: |
+            set -eu
             cd ~/ggsel-monitor
-            # Create .env from example if not exists (user should manually configure .env on server once)
-            if [ ! -f .env ]; then
-              cp .env.example .env
-              echo "⚠️ Created .env from example. Please configure it!"
-            fi
-            
-            # Install dependencies
-            npm install --production
-            
+            test -s .env
+            test -s .state/delivery.sqlite
+            npm ci --omit=dev
+
             # Start or Restart with PM2
             if command -v pm2 &> /dev/null; then
               pm2 restart ggsel-monitor || pm2 start startMonitor-Telegram.js --name "ggsel-monitor"

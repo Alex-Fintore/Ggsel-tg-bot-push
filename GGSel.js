@@ -2,8 +2,9 @@ const request = require('request');
 const crypto = require('crypto');
 require('dotenv').config();
 
-const MAX_RETRIES = 3;
-const RETRY_DELAY = 1000;
+const MAX_RETRIES = 4;
+let rateLimitedUntil = 0;
+const RETRYABLE_ERROR_CODES = ['ETIMEDOUT', 'ECONNRESET', 'ECONNREFUSED', 'ESOCKETTIMEDOUT', 'ERR_REQUEST_TIMEOUT', 'ENOTFOUND', 'EAI_AGAIN', 'ECONNABORTED'];
 const TOKEN_VALIDITY_DURATION = 110 * 60 * 1000; // 1 hour 50 minutes in milliseconds
 
 // Token cache
@@ -14,39 +15,67 @@ let tokenCache = {
 
 const DEBUG_MODE = process.env.DEBUG_MODE === 'true';
 
+function logWithTimestamp(method, args) {
+    const timestamp = new Date().toISOString();
+    console[method](`[${timestamp}]`, ...args);
+}
+
 const logger = {
-    log: (...args) => DEBUG_MODE && console.log(...args),
-    error: (...args) => console.error(...args),
-    warn: (...args) => DEBUG_MODE && console.warn(...args),
-    info: (...args) => console.info(...args)
+    log: (...args) => DEBUG_MODE && logWithTimestamp('log', args),
+    error: (...args) => logWithTimestamp('error', args),
+    warn: (...args) => DEBUG_MODE && logWithTimestamp('warn', args),
+    info: (...args) => DEBUG_MODE && logWithTimestamp('info', args)
 };
 
+
+function isUnsafeReplyPayload(message) {
+    const normalized = String(message || '').trim().toLowerCase();
+    if (!normalized) return false;
+
+    const blockedPatterns = [
+        /^\[debug\]/,
+        /\btest reply\b/,
+        /\bsuccess probe\b/,
+        /\baxios\b/,
+        /\brequest\b/,
+        /\bhelper success\b/,
+        /\bsmoke\b/,
+        /\bdebug from\b/
+    ];
+
+    return blockedPatterns.some((pattern) => pattern.test(normalized));
+}
+
 async function makeRequestWithRetry(options, attempt = 1) {
-    return new Promise((resolve, reject) => {
-        request(options, (error, response, body) => {
-            if (error) {
-                // Retry on network errors or timeouts
-                if (attempt < MAX_RETRIES && ['ETIMEDOUT', 'ECONNRESET', 'ECONNREFUSED', 'ESOCKETTIMEDOUT', 'ERR_REQUEST_TIMEOUT'].includes(error.code)) {
-                    logger.warn(`GGSel request failed (attempt ${attempt}/${MAX_RETRIES}), retrying in ${RETRY_DELAY}ms... Error: ${error.code}`);
-                    setTimeout(() => {
-                        makeRequestWithRetry(options, attempt + 1).then(resolve).catch(reject);
-                    }, RETRY_DELAY);
-                } else {
-                    logger.error(`GGSel request failed after ${attempt} attempts. Error: ${error.message}`);
-                    reject(error); // Final failure after retries or non-retryable error
-                }
-            } else if (!response || response.statusCode < 200 || response.statusCode >= 300) {
-                 // Don't retry on non-2xx status codes immediately, could be API issue
-                 const statusCode = response ? response.statusCode : 'N/A';
-                 const errorMessage = `GGSel API request failed with status ${statusCode}. Body: ${JSON.stringify(body)}`;
-                 logger.error(errorMessage);
-                 reject(new Error(errorMessage));
-            }
-             else {
-                resolve({ response, body }); // Success
-            }
-        });
+    const readOnly = options.retrySafe === true || ['GET', 'HEAD'].includes(String(options.method || 'GET').toUpperCase());
+    const { retryAfter, retryDelay, deliveryError, POLL_INTERVAL_MS } = require('./RetryPolicy');
+    const remaining = rateLimitedUntil - Date.now();
+    if (remaining > 0) throw deliveryError('http_429', 'retry', remaining);
+    const result = await new Promise(resolve => {
+        request(options, (error, response, body) => resolve({ error, response, body }));
     });
+    const { error, response, body } = result;
+    const status = response?.statusCode;
+    const wait = retryAfter(response?.headers?.['retry-after']);
+    if (status === 429) {
+        const pause = Math.max(wait, POLL_INTERVAL_MS);
+        rateLimitedUntil = Date.now() + pause;
+        throw deliveryError('http_429', 'retry', pause);
+    }
+    if (status === 401) clearTokenCache();
+    if (!error && status >= 200 && status < 300) return { response, body };
+    const code = error?.code || `http_${status || 'missing'}`;
+    const transient = error ? RETRYABLE_ERROR_CODES.includes(error.code) : status >= 500;
+    if (readOnly && transient && attempt < MAX_RETRIES) {
+        await new Promise(resolve => setTimeout(resolve, retryDelay(attempt, wait)));
+        return makeRequestWithRetry(options, attempt + 1);
+    }
+    // A POST may have been accepted before its response was lost. Never replay it here.
+    const beforeSend = ['ENOTFOUND', 'EAI_AGAIN', 'ECONNREFUSED'].includes(error?.code);
+    const outcome = readOnly ? (transient ? 'retry' : 'dead')
+        : beforeSend || status === 401 ? 'retry'
+        : !error && status >= 400 && status < 500 ? 'dead' : 'ambiguous';
+    throw deliveryError(code, outcome, wait);
 }
 
 
@@ -64,7 +93,8 @@ async function getToken() {
 
     const headers = {
         'Content-Type': "application/json",
-        'Accept': "application/json"
+        'Accept': "application/json",
+        'User-Agent': "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
     };
 
     const timestamp = Date.now();
@@ -79,8 +109,9 @@ async function getToken() {
     };
 
     const options = {
-        url: "https://seller.ggsel.net/api_sellers/api/apilogin",
+        url: "https://seller.ggsel.com/api_sellers/api/apilogin",
         method: "POST",
+        retrySafe: true, // Authentication has no buyer-message side effect.
         headers: headers,
         json: token_json_request,
         timeout: 10000 // Add a timeout
@@ -96,7 +127,7 @@ async function getToken() {
             logger.log('New token obtained and cached');
             return body.token; // Resolve with token
         } else {
-            logger.error("Token not found in GGSel API response body:", body);
+            logger.error("Token missing from GGSEL authentication response");
             throw new Error('Token not found in GGSel API response');
         }
     } catch (error) {
@@ -112,5 +143,53 @@ function clearTokenCache() {
     logger.log('Token cache cleared');
 }
 
+
+async function sendChatMessage(token, invoiceId, message) {
+    if (!token) {
+        throw require('./RetryPolicy').deliveryError('token_required', 'dead');
+    }
+    if (!invoiceId) {
+        throw require('./RetryPolicy').deliveryError('invoice_required', 'dead');
+    }
+    if (!message || !String(message).trim()) {
+        throw require('./RetryPolicy').deliveryError('message_required', 'dead');
+    }
+
+    const normalizedMessage = String(message).trim();
+    if (process.env.ALLOW_UNSAFE_GGSEL_REPLY !== 'true' && isUnsafeReplyPayload(normalizedMessage)) {
+        throw require('./RetryPolicy').deliveryError('unsafe_reply_blocked', 'dead');
+    }
+
+    const options = {
+        url: `https://seller.ggsel.com/api_sellers/api/debates/v2?token=${token}&id_i=${invoiceId}`,
+        method: 'POST',
+        followRedirect: false,
+        followAllRedirects: false,
+        headers: {
+            'Content-Type': 'application/json',
+            'Accept': 'application/json',
+            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36'
+        },
+        json: { message: normalizedMessage },
+        timeout: 10000
+    };
+
+    const { response, body } = await makeRequestWithRetry(options);
+    if (body && typeof body === 'object' && 'retval' in body && body.retval !== 0) {
+        throw require('./RetryPolicy').deliveryError('ggsel_reply_rejected', 'dead');
+    }
+
+    if (response?.statusCode !== 200) {
+        throw require("./RetryPolicy").deliveryError("ggsel_reply_unconfirmed", "ambiguous");
+    }
+    return {
+        ok: true,
+        statusCode: response?.statusCode || 200,
+        body: body ?? null
+    };
+}
+
 exports.getToken = getToken;
 exports.clearTokenCache = clearTokenCache;
+exports.makeRequestWithRetry = makeRequestWithRetry;
+exports.sendChatMessage = sendChatMessage;
